@@ -1,0 +1,25 @@
+# Single web service. Add Render Dashboard cron jobs that POST to /api/jobs/*
+# (cheaper than one cron service per job). See README.
+
+services:
+  - type: web
+    name: projectvanta
+    runtime: node
+    plan: starter
+    region: oregon
+    buildCommand: npm ci && npx prisma generate && npx prisma migrate deploy && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        sync: false
+      - key: HELIUS_API_KEY
+        sync: false
+      - key: CRON_SECRET
+        generateValue: true
+      - key: HELIUS_RPS
+        value: "4"
+      - key: DEXSCREENER_RPS
+        value: "2"
