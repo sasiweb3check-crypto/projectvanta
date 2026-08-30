@@ -1,0 +1,307 @@
+// North-star architecture (locked-in):
+// TOKEN is the center. Canonical wallet identity lives in ONE table: Wallet.
+// SourceWallet is a thin relation/flag — never a second identity for the same address.
+// All scores, calls, snapshots, and outcomes are point-in-time. Never overwrite history.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Promotion stages: UNKNOWN → OBSERVED → RELEVANT → ENRICHED → INTELLIGENCE → SMART / PROFITABLE
+// Seeing a holder does NOT auto-promote to INTELLIGENCE.
+enum WalletStage {
+  UNKNOWN
+  OBSERVED
+  RELEVANT
+  ENRICHED
+  INTELLIGENCE
+  SMART
+  PROFITABLE
+}
+
+enum TokenLifecycle {
+  NEW
+  VALIDATING
+  ACTIVE
+  WATCH
+  CALLED
+  DEAD
+  REJECTED
+}
+
+enum AlphaEventType {
+  SOURCE_BUY
+  SOURCE_SELL
+  INTELLIGENCE_BUY
+  INTELLIGENCE_SELL
+  HOLDER_APPEAR
+  SIZEABLE_ADD
+}
+
+enum CallStatus {
+  CANDIDATE
+  WATCH
+  OPEN
+  CLOSED
+  EXPIRED
+  SKIPPED
+}
+
+enum NotificationType {
+  SOURCE_ALERT
+  INTELLIGENCE_CONFLUENCE
+  CALL_CREATED
+  QUALITY_UPDATE
+}
+
+enum PaperMode {
+  PAPER
+  DEGEN
+}
+
+enum PaperTradeStatus {
+  OPEN
+  CLOSED
+}
+
+/// Canonical wallet identity. address is unique. Do not duplicate this row.
+model Wallet {
+  id                  String      @id @default(cuid())
+  address             String      @unique
+  stage               WalletStage @default(UNKNOWN)
+  /// 0 ignore / minimal · 1 lightweight · 2 PnL · 3 deep intelligence
+  enrichmentPriority  Int         @default(0)
+  /// quality_score / confidence / sample_size required at ENRICHED+
+  qualityScore        Float?
+  confidence          Float?
+  sampleSize          Int         @default(0)
+  labels              String[]    @default([])
+  firstSeen           DateTime    @default(now())
+  lastSeen            DateTime    @default(now())
+  lastUpdated         DateTime    @updatedAt
+  metadata            Json        @default("{}")
+
+  source              SourceWallet?
+  holderSnapshots     HolderSnapshot[]
+  alphaEvents         AlphaEvent[]
+  paperTrades         PaperTrade[]
+
+  @@index([stage])
+  @@index([enrichmentPriority, stage])
+  @@index([qualityScore])
+  @@index([lastSeen])
+}
+
+/// Thin curated-source flag. REFERENCES Wallet. Never stores a second address copy as identity.
+model SourceWallet {
+  id        String   @id @default(cuid())
+  walletId  String   @unique
+  wallet    Wallet   @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  label     String
+  notes     String?
+  tags      String[] @default([])
+  isActive  Boolean  @default(true)
+  addedAt   DateTime @default(now())
+
+  @@index([isActive])
+}
+
+model Token {
+  id                   String         @id @default(cuid())
+  mint                 String         @unique
+  symbol               String?
+  name                 String?
+  /// On-chain / pair created_at when known (point-in-time source).
+  createdAt            DateTime?
+  firstSeenAt          DateTime       @default(now())
+  lifecycleStage       TokenLifecycle @default(NEW)
+  discoveredByWalletId String?
+  metadata             Json           @default("{}")
+
+  snapshots            Snapshot[]
+  holderSnapshots      HolderSnapshot[]
+  alphaEvents          AlphaEvent[]
+  scores               Score[]
+  calls                Call[]
+  notifications        Notification[]
+  paperTrades          PaperTrade[]
+
+  @@index([lifecycleStage])
+  @@index([firstSeenAt])
+}
+
+/// Point-in-time holder row. Prefer snapshots — never mutate a past rank/balance.
+model HolderSnapshot {
+  id         String   @id @default(cuid())
+  tokenId    String
+  walletId   String
+  /// Raw token amount as string to avoid u64 overflow.
+  balance    String
+  pct        Float?
+  rank       Int?
+  snapshotAt DateTime @default(now())
+
+  token      Token    @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  wallet     Wallet   @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  @@index([tokenId, snapshotAt])
+  @@index([walletId, snapshotAt])
+}
+
+/// Token market state snapshot. Append-only. Never overwrite history.
+model Snapshot {
+  id           String   @id @default(cuid())
+  tokenId      String
+  timestamp    DateTime @default(now())
+  price        Float?
+  marketCap    Float?
+  volume5m     Float?
+  volume1h     Float?
+  volume24h    Float?
+  liquidity    Float?
+  holdersCount Int?
+  buyPressure  Float?
+  safetyFlags  Json     @default("{}")
+  source       String   @default("dexscreener")
+
+  token        Token    @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+
+  @@index([tokenId, timestamp])
+}
+
+/// Bridge between wallet activity and Feature Engine / Call generation.
+model AlphaEvent {
+  id            String         @id @default(cuid())
+  tokenId       String
+  walletId      String
+  eventType     AlphaEventType
+  timestamp     DateTime
+  isSource      Boolean
+  qualityAtTime Float?
+  size          Float?
+  valueUsd      Float?
+  metadata      Json           @default("{}")
+  /// Idempotency key from upstream signature / instruction.
+  externalId    String?        @unique
+
+  token         Token          @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  wallet        Wallet         @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  @@unique([tokenId, walletId, eventType, timestamp])
+  @@index([tokenId, timestamp])
+  @@index([walletId, timestamp])
+  @@index([eventType, timestamp])
+  @@index([isSource, timestamp])
+}
+
+/// Feature Engine output. Append-only point-in-time score.
+model Score {
+  id                     String   @id @default(cuid())
+  tokenId                String
+  timestamp              DateTime @default(now())
+  finalScore             Float
+  sourceAlpha            Float
+  intelligenceConfluence Float
+  rawConfluence          Float
+  independentConfluence  Float
+  marketQuality          Float
+  survival               Float
+  momentum               Float
+  entryQuality           Float
+  sourceAlphaConfidence  Float
+  confluenceConfidence   Float
+  marketConfidence       Float
+  breakdown              Json
+
+  token                  Token    @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+
+  @@index([tokenId, timestamp])
+  @@index([finalScore, timestamp])
+}
+
+/// Call with full source-to-call attribution. Outcome is written later; never rewrite the feature vector.
+model Call {
+  id                    String     @id @default(cuid())
+  tokenId               String
+  calledAt              DateTime   @default(now())
+  entryPrice            Float?
+  entryMc               Float?
+  score                 Float
+  breakdown             Json
+  sourceWalletIds       String[]
+  intelligenceWalletIds String[]
+  alphaEventIds         String[]
+  status                CallStatus @default(CANDIDATE)
+  /// Later outcome (PnL, max multiple, survival). Do not backfill into scores.
+  outcome               Json?
+
+  token                 Token      @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  paperTrades           PaperTrade[]
+
+  @@index([tokenId, calledAt])
+  @@index([status, calledAt])
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  type      NotificationType
+  tokenId   String?
+  payload   Json
+  createdAt DateTime         @default(now())
+  readAt    DateTime?
+
+  token     Token?           @relation(fields: [tokenId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([type, createdAt])
+}
+
+model PaperPortfolio {
+  id          String       @id @default(cuid())
+  name        String       @default("default")
+  mode        PaperMode    @default(PAPER)
+  startingUsd Float        @default(10000)
+  cashUsd     Float        @default(10000)
+  createdAt   DateTime     @default(now())
+
+  trades      PaperTrade[]
+
+  @@unique([name])
+}
+
+/// Realistic paper execution: slippage estimate, fees, point-in-time marks.
+model PaperTrade {
+  id             String           @id @default(cuid())
+  portfolioId    String
+  tokenId        String
+  callId         String?
+  walletId       String?
+  status         PaperTradeStatus @default(OPEN)
+  mode           PaperMode        @default(PAPER)
+  openedAt       DateTime         @default(now())
+  closedAt       DateTime?
+  entryPrice     Float
+  exitPrice      Float?
+  sizeUsd        Float
+  tokensReceived Float
+  slippageBps    Int
+  feeBps         Int
+  /// Append-only mark-to-market history [{ t, price, equityUsd }]
+  marks          Json             @default("[]")
+  realizedPnlUsd Float?
+  maxMultiple    Float?
+  metadata       Json             @default("{}")
+
+  portfolio      PaperPortfolio   @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+  token          Token            @relation(fields: [tokenId], references: [id], onDelete: Restrict)
+  call           Call?            @relation(fields: [callId], references: [id], onDelete: SetNull)
+  wallet         Wallet?          @relation(fields: [walletId], references: [id], onDelete: SetNull)
+
+  @@index([portfolioId, status])
+  @@index([tokenId, openedAt])
+}
